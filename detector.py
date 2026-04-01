@@ -1,82 +1,92 @@
+import base64
+import json
+import logging
+
+import aiohttp
 import cv2
 import numpy as np
-import torch
-from PIL import Image
-from modelscope import AutoProcessor, AutoModelForZeroShotObjectDetection
 
 import config
+from prompt import SYSTEM_PROMPT, USER_PROMPT, JSON_SCHEMA
 
 
-def load_model(device: str):
-    processor = AutoProcessor.from_pretrained(config.MODEL_DIR)
-    model = AutoModelForZeroShotObjectDetection.from_pretrained(config.MODEL_DIR).to(device)
-    return processor, model, device
+def encode_frame(frame_bgr: np.ndarray) -> str:
+    """Encode a BGR frame to a base64 JPEG string (no resizing)."""
+    _, buf = cv2.imencode(".jpg", frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
-def classify_label(raw_label: str) -> str:
-    raw = raw_label.lower().strip()
-    for category, keywords in config.LABEL_MAPPING.items():
-        for kw in keywords:
-            if kw in raw:
-                return category
-    return "unknown"
+async def query_vlm(
+    session: aiohttp.ClientSession,
+    endpoint: str,
+    frame_bgr: np.ndarray,
+) -> dict:
+    """Send a single frame to a vLLM instance and return the parsed JSON result."""
+    image_b64 = encode_frame(frame_bgr)
+    payload = {
+        "model": config.MODEL_NAME,
+        "messages": [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                    },
+                    {"type": "text", "text": USER_PROMPT},
+                ],
+            },
+        ],
+        "max_tokens": config.MAX_TOKENS,
+        "temperature": config.TEMPERATURE,
+        "extra_body": {"guided_json": JSON_SCHEMA},
+    }
+    async with session.post(f"{endpoint}/v1/chat/completions", json=payload) as resp:
+        resp.raise_for_status()
+        data = await resp.json()
+    content = data["choices"][0]["message"]["content"]
+    return json.loads(content)
 
 
-def parse_detections(results: list, frame_idx: int, fps: float) -> list:
-    hits = []
-    for result in results:
-        labels = result.get("labels", [])
-        scores = result.get("scores", [])
-        boxes = result.get("boxes", [])
-        for label, score, box in zip(labels, scores, boxes):
-            category = classify_label(label)
-            if category == "unknown":
-                continue
-            hits.append({
-                "frame_idx": frame_idx,
-                "time_sec": round(frame_idx / fps, 2),
-                "category": category,
-                "raw_label": label,
-                "score": round(float(score), 4),
-                "box": [round(float(v), 2) for v in box.tolist()],
-            })
-    return hits
+def parse_result(vlm_output: dict, frame_idx: int, fps: float) -> dict:
+    """Convert VLM output dict to an internal detection record."""
+    has_gate = vlm_output.get("道闸") == "是"
+    has_truck = vlm_output.get("重型货车") == "是"
+    confidence = int(vlm_output.get("置信度", 0))
+
+    if confidence < config.CONFIDENCE_THRESHOLD:
+        has_gate = False
+        has_truck = False
+
+    categories = []
+    if has_gate:
+        categories.append("道闸")
+    if has_truck:
+        categories.append("重型货车")
+
+    return {
+        "frame_idx": frame_idx,
+        "time_sec": round(frame_idx / fps, 2),
+        "categories": categories,
+        "confidence": confidence,
+        "has_target": bool(categories),
+    }
 
 
-def detect_frame(model_tuple, frame_bgr: np.ndarray) -> list:
-    processor, model, device = model_tuple
-    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    image = Image.fromarray(frame_rgb)
-
-    inputs = processor(
-        images=image,
-        text=config.TEXT_PROMPT,
-        return_tensors="pt",
-    ).to(device)
-
-    with torch.no_grad():
-        outputs = model(**inputs)
-
-    results = processor.post_process_grounded_object_detection(
-        outputs,
-        inputs.input_ids,
-        threshold=config.BOX_THRESHOLD,
-        text_threshold=config.TEXT_THRESHOLD,
-        target_sizes=[image.size[::-1]],
-    )
-    return results
-
-
-def verify_detections(frame_bgr: np.ndarray, detections: list) -> list:
-    """Stage 2 VLM stub — returns detections unchanged."""
-    return detections
-
-
-def process_video(pipe, video_path: str, logger=None) -> dict:
+async def process_video(
+    video_path: str,
+    session: aiohttp.ClientSession,
+    endpoint: str,
+    logger: logging.Logger | None = None,
+) -> dict:
+    """Extract frames at the configured interval and run VLM detection on each."""
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     frame_interval = max(1, int(fps * config.SAMPLE_INTERVAL_SEC))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     detections = []
     frame_idx = 0
@@ -87,23 +97,31 @@ def process_video(pipe, video_path: str, logger=None) -> dict:
             break
 
         if frame_idx % frame_interval == 0:
-            results = detect_frame(pipe, frame)
-            hits = parse_detections(results, frame_idx, fps)
-            hits = verify_detections(frame, hits)
+            try:
+                vlm_output = await query_vlm(session, endpoint, frame)
+                record = parse_result(vlm_output, frame_idx, fps)
 
-            if logger:
-                if hits:
-                    for h in hits:
-                        logger.debug(f"  frame {frame_idx} ({h['time_sec']}s): {h['category']} '{h['raw_label']}' score={h['score']}")
-                else:
-                    logger.debug(f"  frame {frame_idx} ({frame_idx/fps:.1f}s): no detection")
+                if logger:
+                    if record["has_target"]:
+                        logger.debug(
+                            f"  frame {frame_idx} ({record['time_sec']}s): "
+                            f"{record['categories']} confidence={record['confidence']}"
+                        )
+                    else:
+                        logger.debug(
+                            f"  frame {frame_idx} ({frame_idx / fps:.1f}s): no detection"
+                        )
 
-            if hits:
-                detections.extend(hits)
-                if config.EARLY_STOP:
-                    break
+                if record["has_target"]:
+                    detections.append(record)
+                    if config.EARLY_STOP:
+                        break
+            except Exception as e:
+                if logger:
+                    logger.warning(f"  frame {frame_idx}: VLM error: {e}")
 
         frame_idx += 1
 
     cap.release()
     return {"has_target": len(detections) > 0, "detections": detections}
+

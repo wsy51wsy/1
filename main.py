@@ -3,14 +3,14 @@ import sys
 import json
 import logging
 import time
-from pathlib import Path
+import asyncio
 from collections import defaultdict
+from itertools import cycle
 
-import torch
-import torch.distributed as dist
+import aiohttp
 
 import config
-from detector import load_model, process_video
+from detector import process_video
 
 
 # ─── 大包名列表 ────────────────────────────────────────────────────────────────
@@ -21,21 +21,22 @@ PACK_NAMES = [
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def setup_logger(rank: int) -> logging.Logger:
+def setup_logger() -> logging.Logger:
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
-    logger = logging.getLogger(f"rank{rank}")
+    logger = logging.getLogger("dispatcher")
     logger.setLevel(getattr(logging, config.LOG_LEVEL))
     fmt = logging.Formatter(
-        fmt="[%(asctime)s] [Rank " + str(rank) + "] [%(levelname)s] %(message)s",
+        fmt="[%(asctime)s] [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    fh = logging.FileHandler(os.path.join(config.OUTPUT_DIR, f"rank_{rank}.log"), encoding="utf-8")
+    fh = logging.FileHandler(
+        os.path.join(config.OUTPUT_DIR, "dispatcher.log"), encoding="utf-8"
+    )
     fh.setFormatter(fmt)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
     logger.addHandler(fh)
-    if rank == 0:
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(fmt)
-        logger.addHandler(sh)
+    logger.addHandler(sh)
     return logger
 
 
@@ -65,17 +66,16 @@ def flatten_tasks(video_map: dict[str, list[str]]) -> list[tuple[str, str]]:
     return tasks
 
 
-def build_output(all_results: list[list[dict]]) -> tuple[dict, dict]:
+def build_output(all_results: list[dict]) -> tuple[dict, dict]:
     simple = defaultdict(list)
     detail = defaultdict(dict)
 
-    for rank_results in all_results:
-        for item in rank_results:
-            pack = item["pack_name"]
-            fname = item["filename"]
-            if item["has_target"]:
-                simple[pack].append(fname)
-                detail[pack][fname] = {"detections": item["detections"]}
+    for item in all_results:
+        pack = item["pack_name"]
+        fname = item["filename"]
+        if item["has_target"]:
+            simple[pack].append(fname)
+            detail[pack][fname] = {"detections": item["detections"]}
 
     for pack in list(simple.keys()):
         simple[pack] = sorted(simple[pack])
@@ -83,78 +83,77 @@ def build_output(all_results: list[list[dict]]) -> tuple[dict, dict]:
     return dict(simple), dict(detail)
 
 
-def main():
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
+async def run_tasks(tasks: list[tuple[str, str]], logger: logging.Logger) -> list[dict]:
+    """Dispatch all video tasks across vLLM instances using round-robin."""
+    endpoint_iter = cycle(config.VLLM_ENDPOINTS)
+    # Allow up to 16 concurrent requests per vLLM instance
+    semaphore = asyncio.Semaphore(len(config.VLLM_ENDPOINTS) * config.MAX_CONCURRENT_PER_ENDPOINT)
+    total = len(tasks)
 
-    logger = setup_logger(rank)
-    logger.info(f"Distributed init done: world_size={world_size}")
+    connector = aiohttp.TCPConnector(limit=len(config.VLLM_ENDPOINTS) * config.TCP_CONNECTIONS_PER_ENDPOINT)
+    async with aiohttp.ClientSession(connector=connector) as session:
+
+        async def handle_task(i: int, pack_name: str, video_path: str, endpoint: str) -> dict:
+            filename = os.path.basename(video_path)
+            logger.info(f"[{i}/{total}] {pack_name}/{filename} -> {endpoint}")
+            async with semaphore:
+                result = await process_video(video_path, session, endpoint, logger=logger)
+            if result["has_target"]:
+                categories = list({c for d in result["detections"] for c in d["categories"]})
+                logger.info(f"  -> HIT: {categories}")
+            else:
+                logger.debug("  -> no target")
+            return {
+                "pack_name": pack_name,
+                "filename": filename,
+                "has_target": result["has_target"],
+                "detections": result["detections"],
+            }
+
+        coros = [
+            handle_task(i, pack_name, video_path, next(endpoint_iter))
+            for i, (pack_name, video_path) in enumerate(tasks, 1)
+        ]
+        results = await asyncio.gather(*coros)
+
+    return list(results)
+
+
+def main():
+    logger = setup_logger()
+    logger.info("Starting VLM dispatcher (Mode A: 4 × vLLM instances, BF16, TP=2)")
 
     video_map = scan_videos(PACK_NAMES)
     all_tasks = flatten_tasks(video_map)
-    my_tasks = all_tasks[rank::world_size]
-
     total_videos = len(all_tasks)
-    my_count = len(my_tasks)
-    logger.info(f"Total videos: {total_videos}, this rank: {my_count}")
+    logger.info(f"Total videos: {total_videos}")
 
-    model_tuple = load_model(f"cuda:{local_rank}")
-    logger.info(f"Model loaded on cuda:{local_rank}")
-
-    local_results = []
     t0 = time.time()
-
-    for i, (pack_name, video_path) in enumerate(my_tasks, 1):
-        filename = os.path.basename(video_path)
-        logger.info(f"[{i}/{my_count}] {pack_name}/{filename}")
-
-        result = process_video(model_tuple, video_path, logger=logger)
-
-        if result["has_target"]:
-            categories = list({d["category"] for d in result["detections"]})
-            logger.info(f"  -> HIT: {categories}")
-        else:
-            logger.debug(f"  -> no target")
-
-        local_results.append({
-            "pack_name": pack_name,
-            "filename": filename,
-            "has_target": result["has_target"],
-            "detections": result["detections"],
-        })
-
+    all_results = asyncio.run(run_tasks(all_tasks, logger))
     elapsed = time.time() - t0
-    logger.info(f"Rank {rank} done in {elapsed:.1f}s, hits={sum(r['has_target'] for r in local_results)}")
 
-    dist.barrier()
+    hits = sum(r["has_target"] for r in all_results)
+    logger.info(f"Done in {elapsed:.1f}s, hits={hits}/{total_videos}")
 
-    all_results = [None] * world_size
-    dist.all_gather_object(all_results, local_results)
+    simple, detail = build_output(all_results)
 
-    if rank == 0:
-        simple, detail = build_output(all_results)
+    for pack_name in PACK_NAMES:
+        if pack_name not in simple:
+            simple[pack_name] = []
 
-        for pack_name in PACK_NAMES:
-            if pack_name not in simple:
-                simple[pack_name] = []
+    os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+    simple_path = os.path.join(config.OUTPUT_DIR, "results.json")
+    detail_path = os.path.join(config.OUTPUT_DIR, "results_detail.json")
 
-        os.makedirs(config.OUTPUT_DIR, exist_ok=True)
-        simple_path = os.path.join(config.OUTPUT_DIR, "results.json")
-        detail_path = os.path.join(config.OUTPUT_DIR, "results_detail.json")
+    with open(simple_path, "w", encoding="utf-8") as f:
+        json.dump(simple, f, ensure_ascii=False, indent=2)
+    with open(detail_path, "w", encoding="utf-8") as f:
+        json.dump(detail, f, ensure_ascii=False, indent=2)
 
-        with open(simple_path, "w", encoding="utf-8") as f:
-            json.dump(simple, f, ensure_ascii=False, indent=2)
-        with open(detail_path, "w", encoding="utf-8") as f:
-            json.dump(detail, f, ensure_ascii=False, indent=2)
-
-        total_hits = sum(len(v) for v in simple.values())
-        logger.info(f"=== Done! total_hits={total_hits}, saved to {config.OUTPUT_DIR} ===")
-
-    dist.destroy_process_group()
+    total_hits = sum(len(v) for v in simple.values())
+    logger.info(f"=== Done! total_hits={total_hits}, saved to {config.OUTPUT_DIR} ===")
 
 
 if __name__ == "__main__":
     main()
+
